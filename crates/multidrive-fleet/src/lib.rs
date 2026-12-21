@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
+use arc_swap::ArcSwap;
 use dashmap::{DashMap, mapref::entry::Entry};
 use futures::future::{BoxFuture, join_all};
 use multidrive_core::{AppCatalog, AuthStore, InstalledApp, LaneId, VirtualDisplaySpec};
@@ -118,6 +119,7 @@ pub struct FleetOrchestrator {
     lanes: DashMap<LaneId, Arc<ManagedLane>>,
     setup: DashMap<String, Arc<Semaphore>>,
     adb: AdbClient,
+    host_apps: ArcSwap<Vec<(String, Option<String>)>>,
     connector: Arc<Connector>,
     config: LaneConfig,
     auth: Option<AuthStore>,
@@ -150,10 +152,14 @@ impl ManagedLane {
 
 impl FleetOrchestrator {
     pub fn new(auth: AuthStore, config: LaneConfig) -> Arc<Self> {
-        let adb = AdbClient::default();
+        Self::with_adb(auth, config, AdbClient::default())
+    }
+
+    pub fn with_adb(auth: AuthStore, config: LaneConfig, adb: AdbClient) -> Arc<Self> {
         let client = adb.clone();
         Arc::new(Self {
             adb,
+            host_apps: ArcSwap::from_pointee(Vec::new()),
             auth: Some(auth),
             config,
             connector: Arc::new(move |id, options| {
@@ -185,6 +191,7 @@ impl FleetOrchestrator {
     {
         Arc::new(Self {
             adb,
+            host_apps: ArcSwap::from_pointee(Vec::new()),
             auth: None,
             config,
             connector: Arc::new(move |id, options| Box::pin(connector(id, options))),
@@ -192,6 +199,45 @@ impl FleetOrchestrator {
             setup: DashMap::new(),
             shutdown: CancellationToken::new(),
         })
+    }
+    pub fn adb(&self) -> &AdbClient {
+        &self.adb
+    }
+    /// Populate launchable apps discovered directly by the host OS (e.g. Android `PackageManager`).
+    pub fn set_host_apps(&self, apps: Vec<(String, Option<String>)>) {
+        let filtered: Vec<_> = apps
+            .into_iter()
+            .filter(|(pkg, _)| AppCatalog::validate_package(pkg).is_ok())
+            .collect();
+        self.host_apps.store(Arc::new(filtered));
+    }
+    pub async fn pair_wireless(
+        &self,
+        pair_addr: &str,
+        code: &str,
+        connect_addr: Option<&str>,
+    ) -> Result<Value> {
+        let paired = self.adb.pair(pair_addr, code).await?;
+        let mut connected = None;
+        if let Some(addr) = connect_addr.map(str::trim).filter(|s| !s.is_empty()) {
+            connected = Some(self.adb.connect(addr).await?);
+        }
+        let devices = self.devices().await.unwrap_or_default();
+        Ok(json!({
+            "ok": true,
+            "paired": paired,
+            "connected": connected,
+            "devices": devices,
+        }))
+    }
+    pub async fn connect_device(&self, addr: &str) -> Result<Value> {
+        let message = self.adb.connect(addr.trim()).await?;
+        let devices = self.devices().await.unwrap_or_default();
+        Ok(json!({
+            "ok": true,
+            "connected": message,
+            "devices": devices,
+        }))
     }
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
@@ -208,15 +254,14 @@ impl FleetOrchestrator {
     pub async fn apps(&self, filter_device: Option<&str>) -> Result<Vec<InstalledApp>> {
         let serials: Vec<String> = match filter_device {
             Some(serial) => vec![serial.to_owned()],
-            None => self.adb.devices().await?,
+            None => self.adb.devices().await.unwrap_or_default(),
         };
         let queries = serials.iter().map(|serial| async move {
-            let list = self.adb.installed_apps(serial).await?;
-            Ok::<_, anyhow::Error>((serial.clone(), list))
+            let list = self.adb.installed_apps(serial).await.unwrap_or_default();
+            (serial.clone(), list)
         });
         let mut merged = BTreeMap::<String, InstalledApp>::new();
-        for row in join_all(queries).await {
-            let (serial, list) = row?;
+        for (serial, list) in join_all(queries).await {
             for (pkg, label) in list {
                 let info = AppCatalog::describe(&pkg, label.as_deref());
                 let entry = merged
@@ -228,6 +273,24 @@ impl FleetOrchestrator {
                 }
                 if !entry.devices.contains(&serial) {
                     entry.devices.push(serial.clone());
+                }
+            }
+        }
+        let injected = self.host_apps.load();
+        if !injected.is_empty() && filter_device.is_none() {
+            for (pkg, label) in injected.iter() {
+                let info = AppCatalog::describe(pkg, label.as_deref());
+                let entry = merged
+                    .entry(info.package.clone())
+                    .or_insert_with(|| info.clone());
+                if label.is_some() && entry.category == "app" {
+                    entry.label_zh = info.label_zh;
+                    entry.label_en = info.label_en;
+                }
+                for serial in &serials {
+                    if !entry.devices.contains(serial) {
+                        entry.devices.push(serial.clone());
+                    }
                 }
             }
         }

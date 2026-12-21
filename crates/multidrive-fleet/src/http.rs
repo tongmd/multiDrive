@@ -16,11 +16,42 @@ fn reply(result: Result<Value>) -> Reply {
     })
 }
 
+#[derive(Deserialize)]
+struct PairInput {
+    pair_addr: String,
+    code: String,
+    #[serde(default)]
+    connect_addr: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConnectInput {
+    addr: String,
+}
+
+#[derive(Deserialize)]
+struct HostAppEntry {
+    package: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HostAppsInput {
+    apps: Vec<HostAppEntry>,
+}
+
 pub fn router(fleet: Fleet) -> Router {
     Router::new()
         .route(
             "/healthz",
-            get(async || Json(json!({"ok":true,"api":"/v1"}))),
+            get(async |State(f): State<Fleet>| {
+                Json(json!({
+                    "ok": true,
+                    "api": "/v1",
+                    "transport": if f.adb().is_direct_mode() { "native-tcp" } else { "hybrid" },
+                }))
+            }),
         )
         .route(
             "/v1/devices",
@@ -31,6 +62,38 @@ pub fn router(fleet: Fleet) -> Router {
             get(async |State(f): State<Fleet>| {
                 reply(f.apps(None).await.map(|apps| json!({"apps": apps})))
             }),
+        )
+        .route(
+            "/v1/pair",
+            post(async |State(f): State<Fleet>, Json(req): Json<PairInput>| {
+                reply(
+                    f.pair_wireless(&req.pair_addr, &req.code, req.connect_addr.as_deref())
+                        .await,
+                )
+            }),
+        )
+        .route(
+            "/v1/connect",
+            post(
+                async |State(f): State<Fleet>, Json(req): Json<ConnectInput>| {
+                    reply(f.connect_device(&req.addr).await)
+                },
+            ),
+        )
+        .route(
+            "/v1/host-apps",
+            post(
+                async |State(f): State<Fleet>, Json(req): Json<HostAppsInput>| {
+                    let entries: Vec<_> = req
+                        .apps
+                        .into_iter()
+                        .map(|a| (a.package, a.label.filter(|s| !s.trim().is_empty())))
+                        .collect();
+                    let count = entries.len();
+                    f.set_host_apps(entries);
+                    Json(json!({"ok": true, "count": count}))
+                },
+            ),
         )
         .route(
             "/v1/lanes",

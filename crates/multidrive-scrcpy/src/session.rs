@@ -24,10 +24,28 @@ struct Resources {
     port: Option<u16>,
     child: Option<Child>,
     pid: Option<u32>,
+    direct: bool,
 }
 impl Resources {
     async fn cleanup(mut self) -> Result<()> {
         let mut kill = Ok(());
+        if self.direct {
+            if let Some(pid) = self.pid {
+                let stop = format!(
+                    r#"if tr '\000' '\n' < /proc/{pid}/cmdline | grep -qxF 'scid={:08x}'; then kill {pid}; fi"#,
+                    self.scid.0
+                );
+                kill = self
+                    .adb
+                    .run(Some(&self.serial), &["shell", &stop])
+                    .await
+                    .map(|_| ());
+            }
+            if let Some(port) = self.port {
+                let _ = self.adb.remove_direct_forward(&self.serial, port).await;
+            }
+            return kill;
+        }
         if let Some(mut child) = self.child.take() {
             if let Some(pid) = self.pid
                 && matches!(child.try_wait(), Ok(None))
@@ -75,6 +93,7 @@ impl ScrcpyLaneGuard {
             port: None,
             child: None,
             pid: None,
+            direct: false,
         }))
     }
     pub fn scid(&self) -> u32 {
@@ -88,6 +107,9 @@ impl ScrcpyLaneGuard {
     }
     pub(crate) fn started(&mut self, child: Child) {
         self.0.as_mut().unwrap().child = Some(child);
+    }
+    pub(crate) fn mark_direct(&mut self) {
+        self.0.as_mut().unwrap().direct = true;
     }
     pub async fn shutdown(mut self) -> Result<()> {
         tokio::spawn(self.0.take().unwrap().cleanup()).await?

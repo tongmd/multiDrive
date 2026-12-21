@@ -1,15 +1,21 @@
-use crate::{ScrcpyLaneGuard, ScrcpySession};
+use crate::{ScrcpyLaneGuard, ScrcpySession, wireless::DirectAdbPool};
 use anyhow::{Context, Result, ensure};
 use dashmap::DashMap;
 use multidrive_core::{LaneId, VirtualDisplaySpec, aligned_edge, http_client};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap, ffi::OsString, path::PathBuf, process::Stdio, sync::Arc, time::Duration,
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
 };
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::AsyncBufReadExt,
+    io::BufReader,
     process::Command,
     sync::{Mutex, OnceCell},
     time::{sleep, timeout},
@@ -20,6 +26,13 @@ const SERVER_URL: &str =
 const DIGEST: &str = "7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739";
 const JAR: &str = "/data/local/tmp/scrcpy-server";
 
+fn default_data_dir() -> PathBuf {
+    std::env::var_os("MULTIDRIVE_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".multidrive")))
+        .unwrap_or_else(|| std::env::temp_dir().join("multidrive"))
+}
+
 fn verify(bytes: &[u8]) -> Result<()> {
     ensure!(
         format!("{:x}", Sha256::digest(bytes)) == DIGEST,
@@ -27,13 +40,12 @@ fn verify(bytes: &[u8]) -> Result<()> {
     );
     Ok(())
 }
-async fn fetch() -> Result<PathBuf> {
+async fn fetch_into(base_dir: PathBuf) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("MULTIDRIVE_SCRCPY_SERVER") {
         verify(&fs::read(&path).await?)?;
         return Ok(path.into());
     }
-    let dir =
-        PathBuf::from(std::env::var_os("HOME").context("missing HOME")?).join(".multidrive/bin");
+    let dir = base_dir.join("bin");
     let file = dir.join("scrcpy-server-v5.1");
     if let Ok(bytes) = fs::read(&file).await
         && verify(&bytes).is_ok()
@@ -232,6 +244,9 @@ struct Device {
 #[derive(Clone)]
 pub struct AdbClient {
     binary: OsString,
+    data_dir: PathBuf,
+    direct: Arc<DirectAdbPool>,
+    force_direct: bool,
     hosts: Arc<DashMap<String, Arc<Device>>>,
     cache: Arc<OnceCell<PathBuf>>,
     pub(crate) guards: tokio::sync::watch::Sender<()>,
@@ -243,13 +258,45 @@ impl Default for AdbClient {
 }
 impl AdbClient {
     pub fn new(binary: impl Into<OsString>) -> Self {
+        Self::with_options(
+            binary.into(),
+            default_data_dir(),
+            cfg!(target_os = "android")
+                || std::env::var("MULTIDRIVE_NATIVE_ADB").as_deref() == Ok("1"),
+        )
+    }
+
+    pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        Self::with_options(
+            std::env::var_os("ADB").unwrap_or_else(|| "adb".into()),
+            data_dir.into(),
+            true,
+        )
+    }
+
+    pub fn with_options(binary: OsString, data_dir: PathBuf, force_direct: bool) -> Self {
+        let key_path = std::env::var_os("MULTIDRIVE_ADB_KEY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("adbkey"));
         Self {
-            binary: binary.into(),
+            binary,
+            data_dir,
+            direct: Arc::new(DirectAdbPool::new(key_path)),
+            force_direct,
             hosts: Default::default(),
             cache: Default::default(),
             guards: tokio::sync::watch::channel(()).0,
         }
     }
+
+    pub fn is_direct_mode(&self) -> bool {
+        self.force_direct
+    }
+
+    pub fn key_path(&self) -> &Path {
+        self.direct.key_path()
+    }
+
     /// Await guard cleanup, including tasks detached by cancellation during boot.
     pub async fn wait_for_cleanup(&self) {
         self.guards.closed().await;
@@ -265,14 +312,54 @@ impl AdbClient {
         }
         c
     }
+    fn uses_direct(&self, serial: Option<&str>) -> bool {
+        self.force_direct || serial.is_some_and(|s| self.direct.has(s))
+    }
+    pub(crate) async fn remove_direct_forward(&self, serial: &str, port: u16) -> Result<()> {
+        self.direct.forward_remove(serial, port).await
+    }
+    async fn run_direct(&self, serial: Option<&str>, args: &[&str]) -> Result<String> {
+        match args {
+            ["devices"] => {
+                let mut out = String::from("List of devices attached\n");
+                for id in self.direct.serials() {
+                    out.push_str(&format!("{id}\tdevice\n"));
+                }
+                Ok(out)
+            }
+            ["connect", target] => self.direct.connect(target).await,
+            ["push", local, remote] => {
+                let serial = serial.context("direct ADB push requires device serial")?;
+                self.direct.push(serial, Path::new(local), remote).await?;
+                Ok(String::new())
+            }
+            ["shell", rest @ ..] => {
+                let serial = serial.context("direct ADB shell requires device serial")?;
+                let joined = rest.join(" ");
+                timeout(Duration::from_secs(30), self.direct.shell(serial, &joined))
+                    .await
+                    .context("direct ADB shell timed out")?
+            }
+            other => anyhow::bail!("unsupported direct ADB command {other:?}"),
+        }
+    }
     pub(crate) async fn run(&self, serial: Option<&str>, args: &[&str]) -> Result<String> {
-        let output = timeout(
+        if self.uses_direct(serial) {
+            return self.run_direct(serial, args).await;
+        }
+        let spawned = timeout(
             Duration::from_secs(30),
             self.command(serial).args(args).output(),
         )
         .await
-        .context("ADB command timed out")?
-        .context("execute adb")?;
+        .context("ADB command timed out")?;
+        let output = match spawned {
+            Ok(output) => output,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return self.run_direct(serial, args).await;
+            }
+            Err(err) => return Err(err).context("execute adb"),
+        };
         ensure!(
             output.status.success(),
             "ADB failed: {}",
@@ -281,16 +368,22 @@ impl AdbClient {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
     pub async fn devices(&self) -> Result<Vec<String>> {
-        Ok(self
-            .run(None, &["devices"])
-            .await?
-            .lines()
-            .filter_map(|s| {
+        let mut set = std::collections::BTreeSet::<String>::new();
+        for id in self.direct.serials() {
+            set.insert(id);
+        }
+        if !self.force_direct
+            && let Ok(raw) = self.run(None, &["devices"]).await
+        {
+            for id in raw.lines().filter_map(|s| {
                 let mut fields = s.split_whitespace();
                 let id = fields.next()?;
                 (fields.next()? == "device").then(|| id.to_string())
-            })
-            .collect())
+            }) {
+                set.insert(id);
+            }
+        }
+        Ok(set.into_iter().collect())
     }
     pub async fn displays(&self, serial: &str) -> Result<Vec<DisplayInfo>> {
         Ok(parse_displays(
@@ -358,34 +451,30 @@ impl AdbClient {
             "nox" => "127.0.0.1:62001",
             other => other,
         };
-        let response = self.run(None, &["connect", addr]).await?;
-        ensure!(response.contains("connected to "), "{response}");
-        Ok(response)
+        if self.force_direct {
+            return self.direct.connect(addr).await;
+        }
+        match self.run(None, &["connect", addr]).await {
+            Ok(response) if response.contains("connected to ") => Ok(response),
+            _ => self.direct.connect(addr).await,
+        }
     }
     pub async fn pair(&self, target: &str, code: &str) -> Result<String> {
         ensure!(
             !code.is_empty() && code.bytes().all(|v| v.is_ascii_digit()),
             "invalid pairing code"
         );
-        let mut child = self
-            .command(None)
-            .args(["pair", target])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("{code}\n").as_bytes())
-            .await?;
-        let output = timeout(Duration::from_secs(60), child.wait_with_output()).await??;
-        let result = String::from_utf8_lossy(&output.stdout);
-        ensure!(
-            output.status.success() && result.contains("Successfully paired"),
-            "ADB pairing failed"
-        );
-        Ok(result.trim().into())
+        let addr = crate::wireless::resolve_socket_addr(target)?;
+        let code = code.to_owned();
+        let key_path = self.direct.key_path().to_path_buf();
+        timeout(
+            Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || {
+                crate::wireless::pair_wireless_blocking(addr, &code, &key_path)
+            }),
+        )
+        .await
+        .context("wireless pairing timed out")??
     }
     pub async fn dump_ui(&self, serial: &str) -> Result<String> {
         let device = self.host(serial);
@@ -400,7 +489,11 @@ impl AdbClient {
         xml_position(&self.dump_ui(serial).await?, display_id, text)
     }
     pub async fn prefetch(&self) -> Result<PathBuf> {
-        self.cache.get_or_try_init(fetch).await.cloned()
+        let base = self.data_dir.clone();
+        self.cache
+            .get_or_try_init(|| fetch_into(base))
+            .await
+            .cloned()
     }
     pub async fn push(&self, serial: &str) -> Result<()> {
         self.host(serial)
@@ -425,17 +518,26 @@ impl AdbClient {
         command: String,
     ) -> Result<(ScrcpyLaneGuard, u16)> {
         let scid = guard.scid();
-        let port = self
-            .run(
-                Some(serial),
-                &[
-                    "forward",
-                    "tcp:0",
-                    &format!("localabstract:scrcpy_{scid:08x}"),
-                ],
-            )
-            .await?
-            .parse::<u16>()?;
+        let remote = format!("localabstract:scrcpy_{scid:08x}");
+        if self.uses_direct(Some(serial)) {
+            guard.mark_direct();
+            let port = self.direct.forward_ephemeral(serial, &remote).await?;
+            guard.forwarded(port);
+            let pid = self.direct.spawn_daemon(serial, &command).await?;
+            guard.pid(pid);
+            return Ok((guard, port));
+        }
+        let port = match self.run(Some(serial), &["forward", "tcp:0", &remote]).await {
+            Ok(raw) => raw.parse::<u16>()?,
+            Err(_) => {
+                guard.mark_direct();
+                let port = self.direct.forward_ephemeral(serial, &remote).await?;
+                guard.forwarded(port);
+                let pid = self.direct.spawn_daemon(serial, &command).await?;
+                guard.pid(pid);
+                return Ok((guard, port));
+            }
+        };
         ensure!(port > 0, "invalid ADB port");
         guard.forwarded(port);
         // Both exec and env keep the shell PID. Record it for targeted cleanup.
@@ -594,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_push_and_lane_scoped_teardown() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        use tokio::{net::TcpListener, task::JoinSet};
+        use tokio::{io::AsyncWriteExt, net::TcpListener, task::JoinSet};
         let tmp = tempfile::tempdir()?;
         let script = tmp.path().join("adb-mock");
         let log = tmp.path().join("adb-mock.log");

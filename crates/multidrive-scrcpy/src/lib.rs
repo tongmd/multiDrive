@@ -3,6 +3,7 @@ mod adb;
 mod control;
 mod media;
 mod session;
+pub mod wireless;
 
 pub use adb::{AdbClient, DisplayInfo, ScrcpyOptions};
 pub use control::{ControlProtocol, ControlWriterActor, DeviceMessage};

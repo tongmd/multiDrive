@@ -6,15 +6,26 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+adb_client = { version = "4.0.1", default-features = false }
+aes-gcm = "0.10"
 anyhow.workspace = true
+base64.workspace = true
 bytes.workspace = true
+curve25519-dalek = "4"
 dashmap.workspace = true
+getrandom = "0.4"
+hkdf = "0.12"
 multidrive-core.workspace = true
+num-bigint = { package = "num-bigint-dig", version = "0.9" }
+num-traits = "0.2"
 rand.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 roxmltree = "0.21"
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "getrandom", "pkcs1v15"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 serde.workspace = true
 sha2.workspace = true
+tempfile = "3"
 tokio.workspace = true
 uuid.workspace = true
-
-tempfile = "3"
