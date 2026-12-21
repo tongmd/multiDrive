@@ -1,0 +1,5 @@
+[env]
+# Resolve the native compiler through PATH on Apple Silicon. An explicit
+# target-specific compiler in the environment still takes precedence.
+CC_aarch64_apple_darwin = "clang"
+CXX_aarch64_apple_darwin = "clang++"

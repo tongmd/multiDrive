@@ -1,0 +1,20 @@
+[package]
+name = "multidrive-scrcpy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+multidrive-core.workspace = true
+rand.workspace = true
+roxmltree = "0.21"
+serde.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+tempfile = "3"
