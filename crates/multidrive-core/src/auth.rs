@@ -23,6 +23,8 @@ const CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CALLBACK: &str = "http://localhost:1455/auth/callback";
 const TOKEN: &str = "https://auth.openai.com/oauth/token";
 const AUTH: &str = "https://api.openai.com/auth";
+const AGY_TOKEN: &str = "https://oauth2.googleapis.com/token";
+pub const AGY_DEFAULT_PROJECT: &str = "rising-fact-p41fc";
 
 /// Cheap handle to the process-wide HTTP/2 connection pool. Reqwest's
 /// system proxy support honors HTTPS_PROXY, HTTP_PROXY and NO_PROXY.
@@ -34,11 +36,12 @@ pub fn http_client() -> Client {
             // GitHub release assets redirect to a CDN. OAuth POST bodies must
             // never follow redirects, including redirects preserving the method.
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt
-                    .previous()
-                    .iter()
-                    .any(|u| u.host_str() == Some("auth.openai.com"))
-                    || attempt.previous().len() >= 10
+                if attempt.previous().iter().any(|u| {
+                    matches!(
+                        u.host_str(),
+                        Some("auth.openai.com" | "oauth2.googleapis.com")
+                    )
+                }) || attempt.previous().len() >= 10
                 {
                     attempt.stop()
                 } else {
@@ -60,6 +63,14 @@ pub struct Credentials {
     pub email: Option<String>,
     pub plan: Option<String>,
     pub exp: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
 }
 
 fn now() -> u64 {
@@ -121,7 +132,43 @@ impl Credentials {
             email,
             plan,
             exp,
+            provider: old.and_then(|t| t.provider.clone()),
+            model: old.and_then(|t| t.model.clone()),
+            client_id: old.and_then(|t| t.client_id.clone()),
+            client_secret: old.and_then(|t| t.client_secret.clone()),
         })
+    }
+
+    fn from_agy_refresh(tokens: &Value, old: &Self) -> Result<Self> {
+        let access_token =
+            string(&tokens["access_token"]).context("missing refreshed Antigravity token")?;
+        let exp = tokens["expires_in"]
+            .as_u64()
+            .map(|s| now().saturating_add(s))
+            .or_else(|| string(&tokens["expiry"]).and_then(|s| s.parse::<u64>().ok()))
+            .or(old.exp);
+        let refresh_token = string(&tokens["refresh_token"]).or_else(|| old.refresh_token.clone());
+        let account_id = if old.account_id.trim().is_empty() {
+            AGY_DEFAULT_PROJECT.to_owned()
+        } else {
+            old.account_id.clone()
+        };
+        Ok(Self {
+            access_token,
+            account_id,
+            refresh_token,
+            email: old.email.clone(),
+            plan: old.plan.clone().or_else(|| Some("Antigravity".to_owned())),
+            exp,
+            provider: Some("agy".to_owned()),
+            model: old.model.clone(),
+            client_id: old.client_id.clone(),
+            client_secret: old.client_secret.clone(),
+        })
+    }
+
+    pub fn is_agy(&self) -> bool {
+        self.provider.as_deref() == Some("agy")
     }
 
     pub fn needs_refresh(&self) -> bool {
@@ -194,8 +241,11 @@ impl AuthStore {
         let bytes = fs::read(&self.path)
             .await
             .context("cannot read credentials, run multidrive auth login")?;
-        let credentials: Credentials =
+        let mut credentials: Credentials =
             serde_json::from_slice(&bytes).context("invalid auth file")?;
+        if credentials.is_agy() && credentials.account_id.trim().is_empty() {
+            credentials.account_id = AGY_DEFAULT_PROJECT.to_owned();
+        }
         ensure!(
             !credentials.account_id.is_empty() && !credentials.access_token.is_empty(),
             "incomplete auth file"
@@ -235,6 +285,11 @@ impl AuthStore {
         if !current.needs_refresh() {
             return Ok(current);
         }
+        if current.is_agy() {
+            let token_url =
+                env::var("MULTIDRIVE_AGY_TOKEN_URL").unwrap_or_else(|_| AGY_TOKEN.to_owned());
+            return self.refresh_at(&token_url, http_client()).await;
+        }
         self.refresh_at(TOKEN, http_client()).await
     }
 
@@ -248,19 +303,52 @@ impl AuthStore {
             .refresh_token
             .as_deref()
             .context("expired token, run multidrive auth login")?;
-        let response = client
-            .post(url)
-            .form(&[
+        let credentials = if old.is_agy() {
+            let client_id = old
+                .client_id
+                .clone()
+                .or_else(|| env::var("MULTIDRIVE_AGY_CLIENT_ID").ok())
+                .or_else(|| option_env!("ULEMI_AGY_CLIENT_ID").map(str::to_owned))
+                .filter(|s| !s.trim().is_empty())
+                .context("missing Antigravity OAuth client_id for token refresh")?;
+            let client_secret = old
+                .client_secret
+                .clone()
+                .or_else(|| env::var("MULTIDRIVE_AGY_CLIENT_SECRET").ok())
+                .or_else(|| option_env!("ULEMI_AGY_CLIENT_SECRET").map(str::to_owned))
+                .filter(|s| !s.trim().is_empty());
+            let mut params = vec![
                 ("grant_type", "refresh_token"),
-                ("client_id", CLIENT),
+                ("client_id", client_id.as_str()),
                 ("refresh_token", token),
-            ])
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await?;
-        let credentials = Credentials::from_tokens(&response, Some(&old))?;
+            ];
+            if let Some(secret) = client_secret.as_deref() {
+                params.push(("client_secret", secret));
+            }
+            let response = client
+                .post(url)
+                .form(&params)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            Credentials::from_agy_refresh(&response, &old)?
+        } else {
+            let response = client
+                .post(url)
+                .form(&[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", CLIENT),
+                    ("refresh_token", token),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            Credentials::from_tokens(&response, Some(&old))?
+        };
         self.save(&credentials).await?;
         Ok(credentials)
     }
@@ -513,6 +601,76 @@ mod tests {
         store.logout().await?;
         assert!(!dest.exists());
         assert_eq!(fs::read_to_string(source).await?, fixture);
+        fs::remove_dir_all(dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agy_refresh_preserves_project_and_model() -> Result<()> {
+        let dir = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).await?;
+        let dest = dir.join("agy-auth.json");
+        fs::write(
+            &dest,
+            json!({
+                "provider": "agy",
+                "access_token": "stale-agy-token",
+                "account_id": "proj-agy-123",
+                "refresh_token": "agy-refresh-1",
+                "email": "user@example.invalid",
+                "plan": "Antigravity",
+                "model": "gemini-3-flash",
+                "client_id": "test-agy-client",
+                "client_secret": "test-agy-secret",
+                "exp": 1
+            })
+            .to_string(),
+        )
+        .await?;
+        let store = AuthStore::new(Some(dest.clone()))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut request = BufReader::new(socket);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                assert!(request.read_line(&mut header).await.unwrap() > 0);
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(n) = header.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            request.read_exact(&mut body).await.unwrap();
+            let form = String::from_utf8(body).unwrap();
+            assert!(form.contains("refresh_token=agy-refresh-1"));
+            assert!(form.contains("client_secret="));
+            let reply = json!({"access_token":"fresh-agy","expires_in":3600}).to_string();
+            request
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let client = Client::builder().no_proxy().build()?;
+        let refreshed = store.refresh_at(&url, client).await?;
+        server.await?;
+        assert!(refreshed.is_agy());
+        assert_eq!(refreshed.access_token, "fresh-agy");
+        assert_eq!(refreshed.account_id, "proj-agy-123");
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("agy-refresh-1"));
+        assert_eq!(refreshed.model.as_deref(), Some("gemini-3-flash"));
+        assert!(!refreshed.needs_refresh());
         fs::remove_dir_all(dir).await?;
         Ok(())
     }

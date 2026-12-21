@@ -704,14 +704,19 @@ impl DirectAdbPool {
     }
 
     pub async fn shell(&self, serial: &str, command: &str) -> Result<String> {
+        let bytes = self.shell_bytes(serial, command).await?;
+        Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+    }
+
+    pub async fn shell_bytes(&self, serial: &str, command: &str) -> Result<Vec<u8>> {
         let dev = self.ensure_device(serial).await?;
         let cmd = command.to_owned();
-        let res = tokio::task::spawn_blocking(move || -> Result<String> {
+        let res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             let mut out = Vec::new();
             let mut err = Vec::new();
             dev.shell_command(&cmd, Some(&mut out), Some(&mut err))
                 .with_context(|| format!("direct ADB shell failed: {cmd}"))?;
-            Ok(String::from_utf8_lossy(&out).trim().to_owned())
+            Ok(out)
         })
         .await?;
         if res.is_err() && resolve_socket_addr(serial).is_ok() {
@@ -719,11 +724,11 @@ impl DirectAdbPool {
             let _ = self.connect(serial).await?;
             let dev = self.device(serial)?;
             let cmd = command.to_owned();
-            return tokio::task::spawn_blocking(move || -> Result<String> {
+            return tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
                 let mut out = Vec::new();
                 let mut err = Vec::new();
                 dev.shell_command(&cmd, Some(&mut out), Some(&mut err))?;
-                Ok(String::from_utf8_lossy(&out).trim().to_owned())
+                Ok(out)
             })
             .await?;
         }

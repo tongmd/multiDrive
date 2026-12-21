@@ -235,6 +235,97 @@ fn xml_position(xml: &str, id: u32, text: &str) -> Result<(u32, u32)> {
     }
     anyhow::bail!("no visible match in display {id}")
 }
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn extract_png_payload(raw: &[u8]) -> Option<Vec<u8>> {
+    let start = raw
+        .windows(PNG_SIGNATURE.len())
+        .position(|w| w == PNG_SIGNATURE)?;
+    Some(raw[start..].to_vec())
+}
+
+pub fn summarize_ui_xml(xml: &str, display_id: Option<u32>) -> String {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return String::new();
+    };
+    let scope = match display_id {
+        Some(id) => {
+            let has_displays = doc.descendants().any(|n| n.has_tag_name("display"));
+            if has_displays {
+                let Some(found) = doc.descendants().find(|n| {
+                    n.has_tag_name("display")
+                        && n.attribute("id").and_then(|v| v.parse().ok()) == Some(id)
+                }) else {
+                    return String::new();
+                };
+                found
+            } else {
+                doc.root()
+            }
+        }
+        None => doc.root(),
+    };
+    let mut lines = Vec::new();
+    for node in scope.descendants().filter(|n| n.has_tag_name("node")) {
+        let text = node.attribute("text").unwrap_or("").trim();
+        let desc = node.attribute("content-desc").unwrap_or("").trim();
+        let clickable = node.attribute("clickable") == Some("true");
+        let res_id = node
+            .attribute("resource-id")
+            .unwrap_or("")
+            .rsplit_once('/')
+            .map_or("", |(_, s)| s)
+            .trim();
+        if text.is_empty() && desc.is_empty() && (!clickable || res_id.is_empty()) {
+            continue;
+        }
+        let Some(bounds) = node.attribute("bounds") else {
+            continue;
+        };
+        let Ok(parts) = bounds
+            .split(['[', ']', ','])
+            .filter(|s| !s.is_empty())
+            .map(str::parse::<u32>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+        else {
+            continue;
+        };
+        let [x1, y1, x2, y2] = parts[..] else {
+            continue;
+        };
+        if x1 >= x2 || y1 >= y2 {
+            continue;
+        }
+        let cx = x1 + (x2 - x1) / 2;
+        let cy = y1 + (y2 - y1) / 2;
+        let mut line = format!("[{cx},{cy}]");
+        if !text.is_empty() {
+            let clipped: String = text.chars().take(80).collect();
+            line.push_str(&format!(" \"{clipped}\""));
+        }
+        if !desc.is_empty() && desc != text {
+            let clipped: String = desc.chars().take(60).collect();
+            line.push_str(&format!(" ({clipped})"));
+        }
+        if !res_id.is_empty() {
+            line.push_str(&format!(" #{res_id}"));
+        }
+        if clickable {
+            line.push_str(" [tap]");
+        }
+        lines.push(line);
+        if lines.len() >= 56 {
+            break;
+        }
+    }
+    let joined = lines.join("\n");
+    if joined.len() <= 3600 {
+        joined
+    } else {
+        joined.chars().take(3600).collect()
+    }
+}
 #[derive(Default)]
 struct Device {
     pushed: OnceCell<()>,
@@ -488,6 +579,55 @@ impl AdbClient {
     pub async fn find_text(&self, serial: &str, display_id: u32, text: &str) -> Result<(u32, u32)> {
         xml_position(&self.dump_ui(serial).await?, display_id, text)
     }
+    async fn exec_raw_shell(&self, serial: &str, shell_cmd: &str) -> Result<Vec<u8>> {
+        if self.uses_direct(Some(serial)) {
+            return timeout(
+                Duration::from_secs(15),
+                self.direct.shell_bytes(serial, shell_cmd),
+            )
+            .await
+            .context("direct ADB raw shell timed out")?;
+        }
+        let spawned = timeout(
+            Duration::from_secs(15),
+            self.command(Some(serial))
+                .args(["exec-out", shell_cmd])
+                .output(),
+        )
+        .await
+        .context("ADB exec-out timed out")?;
+        match spawned {
+            Ok(out) if out.status.success() => Ok(out.stdout),
+            Ok(out) => anyhow::bail!(
+                "ADB exec-out failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => timeout(
+                Duration::from_secs(15),
+                self.direct.shell_bytes(serial, shell_cmd),
+            )
+            .await
+            .context("direct ADB raw shell timed out")?,
+            Err(err) => Err(err).context("execute adb exec-out"),
+        }
+    }
+    pub async fn shell(&self, serial: &str, command: &str) -> Result<String> {
+        self.run(Some(serial), &["shell", command]).await
+    }
+    pub async fn screencap_png(&self, serial: &str, display_id: Option<u32>) -> Result<Vec<u8>> {
+        let cmd = match display_id {
+            Some(id) => format!("screencap -d {id} -p 2>/dev/null"),
+            None => "screencap -p 2>/dev/null".to_owned(),
+        };
+        let raw = self.exec_raw_shell(serial, &cmd).await?;
+        extract_png_payload(&raw).context("screencap did not return a valid PNG frame")
+    }
+    pub async fn ui_nodes_summary(&self, serial: &str, display_id: Option<u32>) -> String {
+        match timeout(Duration::from_secs(8), self.dump_ui(serial)).await {
+            Ok(Ok(xml)) => summarize_ui_xml(&xml, display_id),
+            _ => String::new(),
+        }
+    }
     pub async fn prefetch(&self) -> Result<PathBuf> {
         let base = self.data_dir.clone();
         self.cache
@@ -654,6 +794,14 @@ mod tests {
         assert_eq!(xml_position(dump, 0, "设置")?, (50, 100));
         assert_eq!(xml_position(dump, 8, "设置")?, (12, 14));
         assert!(xml_position(dump, 2, "设置").is_err());
+        let summary_8 = summarize_ui_xml(dump, Some(8));
+        assert!(summary_8.contains("[12,14]"));
+        assert!(summary_8.contains("设置"));
+        assert!(summarize_ui_xml(dump, Some(2)).is_empty());
+        assert_eq!(
+            extract_png_payload(b"Warning: display\n\x89PNG\r\n\x1a\nbody").as_deref(),
+            Some(&b"\x89PNG\r\n\x1a\nbody"[..])
+        );
         let parsed = parse_displays(
             r#"
             mBaseDisplayInfo=DisplayInfo{"Internal", displayId 0, displayGroupId 0}

@@ -1,4 +1,5 @@
 //! Concurrent lane lifecycle and control planes.
+mod agy;
 mod http;
 pub mod mcp;
 pub use http::router;
@@ -487,7 +488,40 @@ impl FleetOrchestrator {
             planned.push((index, target.angle, meta, spec));
         }
 
+        let use_agy = match &self.auth {
+            Some(store) => store
+                .credentials()
+                .await
+                .map(|c| c.is_agy())
+                .unwrap_or(false),
+            None => false,
+        };
         let vd_label = vd.to_string();
+        if use_agy {
+            let tasks = planned.into_iter().map(|(index, angle, meta, spec)| {
+                let fleet = self.clone();
+                let topic = topic.clone();
+                let vd_text = if vd_label.is_empty() {
+                    "default".to_owned()
+                } else {
+                    vd_label.clone()
+                };
+                async move {
+                    agy::browse_lane_agy(
+                        fleet, index, angle, meta, spec, topic, vd_text, max_items, wait_ms,
+                    )
+                    .await
+                }
+            });
+            let lanes = join_all(tasks).await;
+            return Ok(json!({
+                "request_id": req.request_id,
+                "topic": topic,
+                "virtual_screens": lanes.len(),
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "lanes": lanes,
+            }));
+        }
         let tasks = planned.into_iter().map(|(index, angle, meta, spec)| {
             let fleet = self.clone();
             let vd_text = if vd_label.is_empty() {
@@ -669,5 +703,182 @@ mod tests {
         )
         .unwrap();
         assert!(m.normalize().is_err());
+    }
+
+    #[tokio::test]
+    async fn agy_multimodal_virtual_display_browse_executes_controls_and_returns_items()
+    -> Result<()> {
+        use axum::{Router, extract::State as AxumState, response::IntoResponse, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&dir).await?;
+        let auth_path = dir.join("agy-auth.json");
+        tokio::fs::write(
+            &auth_path,
+            json!({
+                "provider": "agy",
+                "access_token": "agy-test-token",
+                "account_id": "agy-test-proj",
+                "model": "gemini-3-flash",
+                "exp": 4_102_444_800u64
+            })
+            .to_string(),
+        )
+        .await?;
+        let auth = AuthStore::new(Some(auth_path))?;
+
+        let turns = Arc::new(AtomicUsize::new(0));
+        let turns_clone = turns.clone();
+        let agy_app = Router::new()
+            .route(
+                "/v1internal:streamGenerateContent",
+                post(
+                    move |AxumState(counter): AxumState<Arc<AtomicUsize>>,
+                          axum::Json(body): axum::Json<Value>| async move {
+                        let turn = counter.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(body["project"], "agy-test-proj");
+                        assert_eq!(body["model"], "gemini-3-flash");
+                        let sse = if turn == 0 {
+                            let chunk = json!({
+                                "response": {
+                                    "candidates": [{
+                                        "content": {
+                                            "role": "model",
+                                            "parts": [
+                                                {"thought": true, "text": "inspecting virtual screen"},
+                                                {
+                                                    "functionCall": {
+                                                        "name": "tap",
+                                                        "args": {"x": 540, "y": 180}
+                                                    },
+                                                    "thoughtSignature": "sig-turn-0"
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            });
+                            format!("data: {chunk}\n\n")
+                        } else {
+                            let model_turn = &body["request"]["contents"][1];
+                            assert_eq!(
+                                model_turn["parts"][0]["thoughtSignature"],
+                                "sig-turn-0"
+                            );
+                            let chunk = json!({
+                                "response": {
+                                    "candidates": [{
+                                        "content": {
+                                            "role": "model",
+                                            "parts": [{
+                                                "functionCall": {
+                                                    "name": "complete_browse",
+                                                    "args": {
+                                                        "summary": "小红书虚拟屏已刷完露营椅实测",
+                                                        "items": [{
+                                                            "title": "轻量化月亮椅对比",
+                                                            "author": "山野记",
+                                                            "metrics": "3.2k 赞",
+                                                            "summary": "铝合金支架更稳，收纳仅 900g",
+                                                            "caution": "注意泥地防陷脚套"
+                                                        }]
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            });
+                            format!("data: {chunk}\n\n")
+                        };
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    },
+                ),
+            )
+            .with_state(turns_clone);
+        let agy_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let agy_base = format!("http://{}", agy_listener.local_addr()?);
+        let agy_srv = tokio::spawn(async move {
+            let _ = axum::serve(agy_listener, agy_app).await;
+        });
+
+        let control_bytes = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+        let control_sink = control_bytes.clone();
+        let adb = AdbClient::with_options("adb-nonexistent".into(), dir.clone(), true);
+        let fleet = Arc::new(FleetOrchestrator {
+            adb,
+            host_apps: ArcSwap::from_pointee(vec![(
+                "com.xingin.xhs".to_owned(),
+                Some("小红书".to_owned()),
+            )]),
+            auth: Some(auth),
+            config: LaneConfig::default(),
+            connector: Arc::new(move |_id, _opts| {
+                let sink = control_sink.clone();
+                Box::pin(async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await?;
+                    let port = listener.local_addr()?.port();
+                    tokio::spawn(async move {
+                        let (mut video, _) = listener.accept().await.unwrap();
+                        let _ = video.write_all(&[0u8]).await;
+                        let (mut ctrl, _) = listener.accept().await.unwrap();
+                        let _ = video.write_all(&[0u8; 64]).await;
+                        let _ = video.write_all(b"h264").await;
+                        let mut buf = [0u8; 256];
+                        while let Ok(n) = tokio::io::AsyncReadExt::read(&mut ctrl, &mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            sink.lock().await.extend_from_slice(&buf[..n]);
+                        }
+                    });
+                    ScrcpySession::connect(port, false).await
+                })
+            }),
+            lanes: DashMap::new(),
+            setup: DashMap::new(),
+            shutdown: CancellationToken::new(),
+        });
+
+        // Scope env overrides for this test.
+        unsafe {
+            std::env::set_var("MULTIDRIVE_AGY_BASE_URL", &agy_base);
+            std::env::set_var("MULTIDRIVE_AGY_STEP_DELAY_MS", "5");
+        }
+        let res = fleet
+            .browse(BrowseRequest {
+                request_id: Some("req-agy-1".into()),
+                app: Some("小红书".into()),
+                topic: "露营椅推荐".into(),
+                angles: vec!["真实测评".into()],
+                device: Some("127.0.0.1:5555".into()),
+                max_items_per_lane: Some(4),
+                wait_ms: Some(10_000),
+                ..Default::default()
+            })
+            .await?;
+        unsafe {
+            std::env::remove_var("MULTIDRIVE_AGY_BASE_URL");
+            std::env::remove_var("MULTIDRIVE_AGY_STEP_DELAY_MS");
+        }
+        agy_srv.abort();
+
+        assert_eq!(turns.load(Ordering::SeqCst), 2);
+        assert_eq!(res["virtual_screens"], 1);
+        let lane = &res["lanes"][0];
+        assert_eq!(lane["status"], "succeeded");
+        assert_eq!(lane["package"], "com.xingin.xhs");
+        assert_eq!(lane["actions_executed"], 1);
+        assert_eq!(lane["summary"], "小红书虚拟屏已刷完露营椅实测");
+        assert_eq!(lane["items"][0]["title"], "轻量化月亮椅对比");
+        let sent = control_bytes.lock().await;
+        assert!(
+            sent.starts_with(b"\x10\x0f+com.xingin.xhs"),
+            "expected start_app(+com.xingin.xhs) control packet"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
     }
 }
