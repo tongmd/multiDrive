@@ -48,9 +48,9 @@ impl<T: Clone + Send + Sync + 'static> IdempotencyLedger<T> {
                 Entry::Occupied(hit) => hit.get().clone(),
                 Entry::Vacant(miss) => {
                     let reserve = |n| (n < self.capacity).then(|| n + 1);
-                    let slot =
-                        self.used
-                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, reserve);
+                    let slot = self
+                        .used
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, reserve);
                     ensure!(slot.is_ok(), "lane command capacity exhausted");
                     let (sender, receiver) = watch::channel(None);
                     miss.insert(receiver.clone());
