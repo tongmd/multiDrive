@@ -47,11 +47,19 @@ impl<T: Clone + Send + Sync + 'static> IdempotencyLedger<T> {
             match self.entries.entry(id.to_owned()) {
                 Entry::Occupied(hit) => hit.get().clone(),
                 Entry::Vacant(miss) => {
-                    let reserve = |n| (n < self.capacity).then(|| n + 1);
-                    let slot =
-                        self.used
-                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, reserve);
-                    ensure!(slot.is_ok(), "lane command capacity exhausted");
+                    let mut used = self.used.load(Ordering::Relaxed);
+                    loop {
+                        ensure!(used < self.capacity, "lane command capacity exhausted");
+                        match self.used.compare_exchange_weak(
+                            used,
+                            used + 1,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(current) => used = current,
+                        }
+                    }
                     let (sender, receiver) = watch::channel(None);
                     miss.insert(receiver.clone());
                     tokio::spawn(async move {
