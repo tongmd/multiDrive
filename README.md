@@ -143,4 +143,4 @@ The tests use synthetic credentials, local sockets and locally generated baselin
 
 **Delivery semantics.** Each lane remembers up to 65,536 unique DataChannel command IDs in memory, including failures. Retries share the original result. At capacity, new IDs fail so accepted IDs remain protected. A socket flush confirms host delivery to the transport. Device crashes, ambiguous disconnects and process restarts fall outside this guarantee. The runtime avoids replaying uncertain writes.
 
-[MIT license](LICENSE)
+[Apache License 2.0](LICENSE)
